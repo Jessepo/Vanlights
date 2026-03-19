@@ -1,26 +1,29 @@
 #include "FaBoPWM_PCA9685.h"
 #include <WiFi.h>
 #include <WebServer.h>
-#include <esp_task_wdt.h>
+#include <ESPmDNS.h>
+#include <Wire.h>
 
 // ── WiFi config ───────────────────────────────────────────────────
 const char* AP_SSID     = "Rufus";
 const char* AP_PASSWORD = "mowgliehayduke";
 
 // ── Pin & channel config ──────────────────────────────────────────
-#define NUM_CHANNELS   7
-#define NUM_BUTTONS    8
+#define NUM_CHANNELS   8
+#define NUM_BUTTONS    4
 #define WDT_TIMEOUT    3
 #define RAMP_UP_MS     5
 #define DIM_INTERVAL   5
 #define SHORT_MIN      2
-#define SHORT_MAX      45
+#define SHORT_MAX      55
 #define DIM_STEP       2.55
 
-const int buttonPins[NUM_BUTTONS] = {0, 2, 4, 5, 17, 18, 19, 32};
+// J4: IO17=Cabinet Side, IO18=Cabinet, IO19=Couch, IO32=Ceiling
+const int buttonPins[NUM_BUTTONS]     = {17, 18, 19, 32};
+const int buttonChannels[NUM_BUTTONS] = {3, 5, 4, 6};
 
 // ── State arrays ──────────────────────────────────────────────────
-int   pwm[NUM_CHANNELS]         = {100,100,100,100,100,100,100};
+int   pwm[NUM_CHANNELS]         = {100,100,100,100,100,100,100,100};
 bool  light[NUM_CHANNELS]       = {false};
 bool  rampReady[NUM_CHANNELS]   = {false};
 bool  pwmDir[NUM_CHANNELS]      = {false};
@@ -35,10 +38,7 @@ bool hold    = false;
 bool counterRun = false;
 int  pressed = 0;
 
-// ── Mutex for shared state (dual core) ───────────────────────────
-portMUX_TYPE stateMux = portMUX_INITIALIZER_UNLOCKED;
-
-FaBoPWM faboPWM;
+FaBoPWM faboPWM(0x55);
 WebServer server(80);
 
 // ── HTML UI (stored in flash) ─────────────────────────────────────
@@ -259,7 +259,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
 <body>
 
 <header>
-  <div class="logo">Rufus</div>
+  <div class="logo">Van Lights</div>
   <div class="status-dot" id="dot"></div>
 </header>
 
@@ -270,30 +270,35 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
 
 <div class="channels" id="channels"></div>
 
-<div class="footer">Connected &bull; VanLights AP</div>
+<div class="footer">Connected &bull; Rufus</div>
 
 <script>
-const NAMES = ['Channel 1','Channel 2','Channel 3','Cabinet 0','Cabinet 1','Cabinet 2','Ceiling'];
+const NAMES = [
+  { label: 'Cabinet Side', ch: 3 },
+  { label: 'Cabinet',      ch: 5 },
+  { label: 'Couch',        ch: 4 },
+  { label: 'Ceiling',      ch: 6 },
+];
 
 // Build channel cards
 const container = document.getElementById('channels');
-NAMES.forEach((name, i) => {
+NAMES.forEach((item) => {
   container.innerHTML += `
-  <div class="channel-card" id="card-${i}">
-    <div class="ch-toggle" onclick="toggle(${i})">
+  <div class="channel-card" id="card-${item.ch}">
+    <div class="ch-toggle" onclick="toggle(${item.ch})">
       <svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
         <path d="M12 2a7 7 0 0 1 7 7c0 2.6-1.4 4.9-3.5 6.2V17a1 1 0 0 1-1 1h-5a1 1 0 0 1-1-1v-1.8A7 7 0 0 1 12 2zm-1.5 18h3v1.5a.5.5 0 0 1-.5.5h-2a.5.5 0 0 1-.5-.5V20z"/>
       </svg>
     </div>
     <div class="ch-info">
-      <div class="ch-label">${name}</div>
+      <div class="ch-label">${item.label}</div>
       <input class="ch-slider" type="range" min="1" max="100" value="39"
-        id="slider-${i}"
-        oninput="onSlider(${i}, this.value)"
-        onchange="setBrightness(${i}, this.value)"
+        id="slider-${item.ch}"
+        oninput="onSlider(${item.ch}, this.value)"
+        onchange="setBrightness(${item.ch}, this.value)"
         onclick="e => e.stopPropagation()">
     </div>
-    <div class="ch-pct" id="pct-${i}">–</div>
+    <div class="ch-pct" id="pct-${item.ch}">–</div>
   </div>`;
 });
 
@@ -308,11 +313,13 @@ function onSlider(ch, val) {
 
 function applyState(data) {
   document.getElementById('dot').classList.add('live');
-  data.channels.forEach((ch, i) => {
-    const card    = document.getElementById('card-'+i);
-    const slider  = document.getElementById('slider-'+i);
-    const pct     = document.getElementById('pct-'+i);
-    const bright  = Math.round(ch.pwm / 255 * 100);
+  NAMES.forEach((item) => {
+    const ch     = data.channels[item.ch];
+    if (!ch) return;
+    const card   = document.getElementById('card-'+item.ch);
+    const slider = document.getElementById('slider-'+item.ch);
+    const pct    = document.getElementById('pct-'+item.ch);
+    const bright = Math.round(ch.pwm / 255 * 100);
     if (ch.on) card.classList.add('active');
     else        card.classList.remove('active');
     slider.value = bright;
@@ -374,7 +381,6 @@ setInterval(fetchState, 2000);
 // ── JSON state helper ─────────────────────────────────────────────
 String getStateJSON() {
     String json = "{\"channels\":[";
-    portENTER_CRITICAL(&stateMux);
     for (int ch = 0; ch < NUM_CHANNELS; ch++) {
         json += "{\"on\":";
         json += light[ch] ? "true" : "false";
@@ -383,14 +389,12 @@ String getStateJSON() {
         json += "}";
         if (ch < NUM_CHANNELS - 1) json += ",";
     }
-    portEXIT_CRITICAL(&stateMux);
     json += "]}";
     return json;
 }
 
 // ── Light control helpers ─────────────────────────────────────────
 void toggleChannel(int ch) {
-    portENTER_CRITICAL(&stateMux);
     if (light[ch]) {
         pwmDir[ch]    = true;
         light[ch]     = false;
@@ -400,18 +404,15 @@ void toggleChannel(int ch) {
         light[ch]     = true;
         rampReady[ch] = false;
     }
-    portEXIT_CRITICAL(&stateMux);
 }
 
 void setAllLights(bool state) {
-    portENTER_CRITICAL(&stateMux);
     for (int ch = 0; ch < NUM_CHANNELS; ch++) {
-        light[ch]     = state;
-        rampReady[ch] = false;
+        light[ch]       = state;
+        rampReady[ch]   = false;
         rampCounter[ch] = 0;
         if (!state) faboPWM.set_channel_value(ch, 0);
     }
-    portEXIT_CRITICAL(&stateMux);
 }
 
 // ── Web server routes ─────────────────────────────────────────────
@@ -432,29 +433,27 @@ void setupRoutes() {
     server.on("/toggle/4", HTTP_GET, []() { toggleChannel(4); server.send(200, "application/json", getStateJSON()); });
     server.on("/toggle/5", HTTP_GET, []() { toggleChannel(5); server.send(200, "application/json", getStateJSON()); });
     server.on("/toggle/6", HTTP_GET, []() { toggleChannel(6); server.send(200, "application/json", getStateJSON()); });
+    server.on("/toggle/7", HTTP_GET, []() { toggleChannel(7); server.send(200, "application/json", getStateJSON()); });
 
-    // Set brightness: /brightness/0/200 (channel / raw 0-255)
-    server.on("/brightness/0", HTTP_GET, []() { portENTER_CRITICAL(&stateMux); pwm[0] = server.pathArg(0).toInt(); portEXIT_CRITICAL(&stateMux); server.send(200, "application/json", getStateJSON()); });
-    server.on("/brightness/1", HTTP_GET, []() { portENTER_CRITICAL(&stateMux); pwm[1] = server.pathArg(0).toInt(); portEXIT_CRITICAL(&stateMux); server.send(200, "application/json", getStateJSON()); });
-    server.on("/brightness/2", HTTP_GET, []() { portENTER_CRITICAL(&stateMux); pwm[2] = server.pathArg(0).toInt(); portEXIT_CRITICAL(&stateMux); server.send(200, "application/json", getStateJSON()); });
-    server.on("/brightness/3", HTTP_GET, []() { portENTER_CRITICAL(&stateMux); pwm[3] = server.pathArg(0).toInt(); portEXIT_CRITICAL(&stateMux); server.send(200, "application/json", getStateJSON()); });
-    server.on("/brightness/4", HTTP_GET, []() { portENTER_CRITICAL(&stateMux); pwm[4] = server.pathArg(0).toInt(); portEXIT_CRITICAL(&stateMux); server.send(200, "application/json", getStateJSON()); });
-    server.on("/brightness/5", HTTP_GET, []() { portENTER_CRITICAL(&stateMux); pwm[5] = server.pathArg(0).toInt(); portEXIT_CRITICAL(&stateMux); server.send(200, "application/json", getStateJSON()); });
-    server.on("/brightness/6", HTTP_GET, []() { portENTER_CRITICAL(&stateMux); pwm[6] = server.pathArg(0).toInt(); portEXIT_CRITICAL(&stateMux); server.send(200, "application/json", getStateJSON()); });
+    // Set brightness: /brightness/ch/value handled by onNotFound
+    server.on("/brightness/0", HTTP_GET, []() { pwm[0] = server.pathArg(0).toInt(); server.send(200, "application/json", getStateJSON()); });
+    server.on("/brightness/1", HTTP_GET, []() { pwm[1] = server.pathArg(0).toInt(); server.send(200, "application/json", getStateJSON()); });
+    server.on("/brightness/2", HTTP_GET, []() { pwm[2] = server.pathArg(0).toInt(); server.send(200, "application/json", getStateJSON()); });
+    server.on("/brightness/3", HTTP_GET, []() { pwm[3] = server.pathArg(0).toInt(); server.send(200, "application/json", getStateJSON()); });
+    server.on("/brightness/4", HTTP_GET, []() { pwm[4] = server.pathArg(0).toInt(); server.send(200, "application/json", getStateJSON()); });
+    server.on("/brightness/5", HTTP_GET, []() { pwm[5] = server.pathArg(0).toInt(); server.send(200, "application/json", getStateJSON()); });
+    server.on("/brightness/6", HTTP_GET, []() { pwm[6] = server.pathArg(0).toInt(); server.send(200, "application/json", getStateJSON()); });
 
     // Handle /brightness/ch/value pattern
     server.onNotFound([]() {
         String uri = server.uri();
-        // /brightness/CH/VAL
         if (uri.startsWith("/brightness/")) {
             int slash2 = uri.indexOf('/', 12);
             if (slash2 > 0) {
                 int ch  = uri.substring(12, slash2).toInt();
                 int val = uri.substring(slash2 + 1).toInt();
                 if (ch >= 0 && ch < NUM_CHANNELS && val >= 0 && val <= 255) {
-                    portENTER_CRITICAL(&stateMux);
                     pwm[ch] = val;
-                    portEXIT_CRITICAL(&stateMux);
                     server.send(200, "application/json", getStateJSON());
                     return;
                 }
@@ -465,22 +464,6 @@ void setupRoutes() {
 
     server.on("/all/on",  HTTP_GET, []() { setAllLights(true);  server.send(200, "application/json", getStateJSON()); });
     server.on("/all/off", HTTP_GET, []() { setAllLights(false); server.send(200, "application/json", getStateJSON()); });
-}
-
-// ── Web task (Core 0) ─────────────────────────────────────────────
-void webTask(void* param) {
-    WiFi.softAP(AP_SSID, AP_PASSWORD);
-    Serial.print("AP IP: ");
-    Serial.println(WiFi.softAPIP());
-
-    setupRoutes();
-    server.begin();
-    Serial.println("Web server started");
-
-    while (true) {
-        server.handleClient();
-        delay(2);
-    }
 }
 
 // ── I2C bus unstick ───────────────────────────────────────────────
@@ -498,18 +481,20 @@ void clearI2CBus() {
 
 // ── Setup ─────────────────────────────────────────────────────────
 void setup() {
+    clearI2CBus();
+    Wire.begin(21, 22);
     Serial.begin(115200);
     Serial.println("START");
-
-    clearI2CBus();
 
     for (int i = 0; i < NUM_BUTTONS; i++) {
         pinMode(buttonPins[i], INPUT_PULLUP);
     }
 
+    delay(100);
+
     if (faboPWM.begin()) {
         Serial.println("PCA9685 found");
-        for (int ch = 0; ch < NUM_CHANNELS; ch++) faboPWM.init(ch);
+        faboPWM.init(0);
     }
     faboPWM.set_hz(300);
 
@@ -518,24 +503,30 @@ void setup() {
     delay(200);
     for (int ch = 0; ch < NUM_CHANNELS; ch++) faboPWM.set_channel_value(ch, 0);
 
-    // Start web server on Core 0
-    xTaskCreatePinnedToCore(webTask, "WebTask", 8192, NULL, 1, NULL, 0);
 
-    // Watchdog on Core 1 (loop)
-    esp_task_wdt_init(WDT_TIMEOUT, true);
-    esp_task_wdt_add(NULL);
+    WiFi.mode(WIFI_AP);
+    delay(500);
+    WiFi.softAP(AP_SSID, AP_PASSWORD);
+    delay(500);
+    Serial.print("AP IP: ");
+    Serial.println(WiFi.softAPIP());
+    MDNS.begin("rufus");
+    delay(200);
+    setupRoutes();
+    server.begin();
+    Serial.println("Web server started");
 }
 
-// ── Main loop (Core 1) ────────────────────────────────────────────
+// ── Main loop ────────────────────────────────────────────────────
 void loop() {
-    esp_task_wdt_reset();
+    server.handleClient();
     unsigned long now = millis();
 
     // Read buttons
     pressed = 0;
     for (int i = 0; i < NUM_BUTTONS; i++) {
         if (digitalRead(buttonPins[i]) == LOW) {
-            channelSelect = (i == 0) ? 7 : i - 1;
+            channelSelect = buttonChannels[i];
             pressed = 1;
             break;
         }
@@ -550,19 +541,16 @@ void loop() {
 
         if (hold && channelSelect < NUM_CHANNELS) {
             int ch = channelSelect;
-            portENTER_CRITICAL(&stateMux);
             if (rampReady[ch] && light[ch]) {
                 if (!pwmDir[ch] && pwm[ch] <= 253) pwm[ch] += DIM_STEP;
                 else if (pwmDir[ch] && pwm[ch] >= 6) pwm[ch] -= DIM_STEP;
             }
-            portEXIT_CRITICAL(&stateMux);
         }
     }
 
     // Ramp timer
     if (now - rampMillis >= RAMP_UP_MS) {
         rampMillis = now;
-        portENTER_CRITICAL(&stateMux);
         for (int ch = 0; ch < NUM_CHANNELS; ch++) {
             if (light[ch] && !rampReady[ch]) {
                 if (rampCounter[ch] < pwm[ch]) {
@@ -587,30 +575,23 @@ void loop() {
                 faboPWM.set_channel_value(ch, pwm[ch] * 16);
             }
         }
-        portEXIT_CRITICAL(&stateMux);
     }
 
     // Short press
     if (pressed == 0 && timerCounter > SHORT_MIN && timerCounter < SHORT_MAX) {
-        if (channelSelect == 7) {
-            bool anyOn = false;
-            for (int ch = 0; ch < NUM_CHANNELS; ch++) if (light[ch]) { anyOn = true; break; }
-            setAllLights(!anyOn);
-        } else {
+        if (channelSelect < NUM_CHANNELS) {
             toggleChannel(channelSelect);
         }
         timerCounter = 0;
     }
 
     // Hold detect / release
-    hold = (pressed == 1 && timerCounter > SHORT_MAX);
+    hold = (pressed == 1 && timerCounter > SHORT_MAX && channelSelect < NUM_CHANNELS);
 
     if (pressed == 0 && timerCounter > SHORT_MAX) {
-        portENTER_CRITICAL(&stateMux);
         for (int ch = 0; ch < NUM_CHANNELS; ch++) {
             pwmDir[ch] = (pwm[ch] >= 128);
         }
-        portEXIT_CRITICAL(&stateMux);
         timerCounter = 0;
     }
 }
